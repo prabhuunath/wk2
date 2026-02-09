@@ -1,61 +1,69 @@
 const express = require('express');
 const http = require('http');
 const socketIo = require('socket.io');
-const path = require('path');
 
 const app = express();
 const server = http.createServer(app);
 const io = socketIo(server);
 
 // Serve static files
-app.use(express.static(path.join(__dirname, 'public')));
+app.use(express.static(__dirname));
+
+app.get('/', (req, res) => {
+    res.sendFile(__dirname + '/index.html');
+});
 
 // Store active frequencies and users
-const activeFrequencies = new Map(); // frequency -> array of socketIds
+const activeFrequencies = new Map();
 
 io.on('connection', (socket) => {
-    console.log('New user connected:', socket.id);
+    console.log('User connected:', socket.id);
 
-    // Join a frequency channel
     socket.on('join-frequency', (frequency) => {
-        // Leave previous frequency if any
+        // Leave previous frequency
         if (socket.currentFrequency) {
-            leaveFrequency(socket);
+            socket.leave(socket.currentFrequency);
+            socket.to(socket.currentFrequency).emit('user-left', socket.id);
         }
 
         socket.currentFrequency = frequency;
-        
-        // Initialize frequency if not exists
-        if (!activeFrequencies.has(frequency)) {
-            activeFrequencies.set(frequency, new Set());
-        }
-        
-        // Add user to frequency
-        activeFrequencies.get(frequency).add(socket.id);
-        
-        // Join socket room for this frequency
         socket.join(frequency);
         
-        console.log(`User ${socket.id} joined frequency ${frequency}`);
+        // Get users in this frequency
+        const room = io.sockets.adapter.rooms.get(frequency);
+        const users = room ? Array.from(room).filter(id => id !== socket.id) : [];
         
-        // Notify others in the frequency
+        // Notify existing users
         socket.to(frequency).emit('user-joined', socket.id);
         
-        // Send list of current users to the new user
-        const users = Array.from(activeFrequencies.get(frequency))
-            .filter(id => id !== socket.id);
+        // Send existing users to new user
         socket.emit('current-users', users);
+        
+        console.log(`${socket.id} joined ${frequency}`);
     });
 
-    // Handle signaling for WebRTC
-    socket.on('signal', ({ to, signal }) => {
-        io.to(to).emit('signal', {
+    // WebRTC signaling
+    socket.on('offer', (data) => {
+        socket.to(data.to).emit('offer', {
             from: socket.id,
-            signal: signal
+            offer: data.offer
         });
     });
 
-    // Handle audio transmission status
+    socket.on('answer', (data) => {
+        socket.to(data.to).emit('answer', {
+            from: socket.id,
+            answer: data.answer
+        });
+    });
+
+    socket.on('ice-candidate', (data) => {
+        socket.to(data.to).emit('ice-candidate', {
+            from: socket.id,
+            candidate: data.candidate
+        });
+    });
+
     socket.on('audio-transmission-start', () => {
         if (socket.currentFrequency) {
             socket.to(socket.currentFrequency).emit('audio-transmission-start', socket.id);
@@ -68,32 +76,12 @@ io.on('connection', (socket) => {
         }
     });
 
-    // Handle disconnect
     socket.on('disconnect', () => {
-        leaveFrequency(socket);
+        if (socket.currentFrequency) {
+            socket.to(socket.currentFrequency).emit('user-left', socket.id);
+        }
         console.log('User disconnected:', socket.id);
     });
-
-    // Leave frequency function
-    function leaveFrequency(socket) {
-        if (socket.currentFrequency) {
-            const frequency = socket.currentFrequency;
-            const users = activeFrequencies.get(frequency);
-            
-            if (users) {
-                users.delete(socket.id);
-                socket.to(frequency).emit('user-left', socket.id);
-                
-                // Remove frequency if empty
-                if (users.size === 0) {
-                    activeFrequencies.delete(frequency);
-                }
-            }
-            
-            socket.leave(frequency);
-            socket.currentFrequency = null;
-        }
-    }
 });
 
 const PORT = process.env.PORT || 3000;
